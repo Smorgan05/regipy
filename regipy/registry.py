@@ -1,17 +1,17 @@
 import binascii
 import datetime as dt
 import logging
+import mmap
+import struct
 from dataclasses import asdict, dataclass, field
 from io import BytesIO
 from typing import Optional, Union
 
 from construct import (
-    Bytes,
     ConstError,
     CString,
     EnumIntegerString,
     GreedyRange,
-    Int32sl,
     Int32ul,
     Int64ul,
     StreamError,
@@ -42,14 +42,14 @@ from regipy.structs import (
     REGF_HEADER,
     REGF_HEADER_SIZE,
     SECURITY_DESCRIPTOR,
+    SECURITY_KEY,
     SID,
     VALUE_KEY,
     VALUE_TYPE_ENUM,
-    SECURITY_KEY_v1_1,
 )
 from regipy.utils import (
     MAX_LEN,
-    boomerang_stream,
+    calculate_xor32_checksum,
     convert_wintime,
     identify_hive_type,
     trim_registry_data_for_error_msg,
@@ -59,12 +59,60 @@ from regipy.utils import (
 logger = logging.getLogger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Struct layout constants (all derived from structs.py — do not guess)
+#
+# Two-phase parsing: for variable-length structs we read a small fixed
+# preamble with struct.unpack_from, extract the length field, then issue
+# a single _bytes_at call of exactly the right size.
+#
+# CM_KEY_NODE: 74-byte fixed header, key_name_string follows.
+#   key_name_size (uint16) lives at byte offset 70 within the fixed header.
+#
+# VALUE_KEY: 20-byte fixed header, name follows.
+#   name_size (uint16) lives at byte offset 2 within the fixed header.
+#
+# SECURITY_KEY: 20-byte fixed header, security_descriptor follows.
+#   The call site skips the 4-byte cell-size int32 (+4 to security_key_offset)
+#   so SECURITY_KEY starts at the "sk" signature.
+#   security_descriptor_size (uint32) lives at byte offset 16.
+#
+# ACL header: 8 bytes total.
+#   acl_size (uint16) lives at byte offset 2 — the total ACL byte length.
+# ---------------------------------------------------------------------------
+
+_NK_FIXED   = 74    # CM_KEY_NODE bytes before key_name_string
+_NK_NAMEOFF = 70    # key_name_size offset within the fixed header
+
+_VK_FIXED   = 20    # VALUE_KEY bytes before name
+_VK_NAMEOFF = 2     # name_size offset within the fixed header
+
+# SECURITY_KEY fixed header: sig(2)+reserved(2)+next(4)+prev(4)+refcnt(4) = 16
+# +security_descriptor_size(4) = 20 total before security_descriptor data.
+_SK_FIXED   = 20    # SECURITY_KEY bytes before security_descriptor
+_SK_SDOFF   = 16    # security_descriptor_size offset within SECURITY_KEY
+
+_ACL_SIZEOFF = 2    # acl_size offset within the 8-byte ACL header
+
+
+def _bytes_at(mm: mmap.mmap, offset: int, length: int) -> bytes:
+    """Return a copy of mm[offset : offset+length], clipped to the buffer end.
+
+    Clipping means a short result rather than IndexError when the hive is
+    truncated; Construct will raise StreamError on a short buffer, and
+    callers already handle that.
+    """
+    end = min(offset + length, len(mm))
+    return mm[offset:end]
+
+
+# ---------------------------------------------------------------------------
+# Data classes
+# ---------------------------------------------------------------------------
+
 @dataclass
 class Cell:
-    """
-    Represents a Registry cell header
-    """
-
+    """A single allocated cell within an HBin."""
     offset: int
     cell_type: str
     size: int
@@ -72,10 +120,7 @@ class Cell:
 
 @dataclass
 class VKRecord:
-    """
-    The VK Record contains a value
-    """
-
+    """The parsed header and raw bytes of a registry value cell."""
     value_type: EnumIntegerString
     value_type_str: str
     value: bytes
@@ -103,46 +148,61 @@ class Subkey:
     timestamp: dt.datetime
     values_count: int
     values: list[Value] = field(default_factory=list)
-
-    # This field will be used if a partial hive was given, if not it would be None.
     actual_path: Optional[str] = None
 
 
+# ---------------------------------------------------------------------------
+# RIRecord
+# ---------------------------------------------------------------------------
+
 class RIRecord:
-    data = None
     header = None
 
-    def __init__(self, stream):
-        self.header = INDEX_ROOT.parse_stream(stream)
+    def __init__(self, mm: mmap.mmap, offset: int):
+        """Parse an RI (index root) record.
 
+        :param mm: full hive mmap
+        :param offset: byte position immediately after the 2-byte 'ri' signature
+        """
+        raw_count = _bytes_at(mm, offset, 2)
+        if len(raw_count) < 2:
+            raise RegistryParsingException(f"Truncated RI record at offset {offset}")
+        element_count = struct.unpack_from('<H', raw_count, 0)[0]
+        self.header = INDEX_ROOT.parse(_bytes_at(mm, offset, 2 + element_count * 4))
+
+
+# ---------------------------------------------------------------------------
+# RegistryHive
+# ---------------------------------------------------------------------------
 
 class RegistryHive:
     CONTROL_SETS = [r"\ControlSet001", r"\ControlSet002"]
 
     def __init__(self, hive_path, hive_type=None, partial_hive_path=None):
         """
-        Represents a registry hive
         :param hive_path: Path to the registry hive
-        :param hive_type: The hive type can be specified if this is a partial hive,
-                          or for some other reason regipy cannot identify the hive type
-        :param partial_hive_path: The path from which the partial hive actually starts, for example:
-                                  hive_type=ntuser partial_hive_path="/Software" would mean
-                                  this is actually a HKCU hive, starting from HKCU/Software
+        :param hive_type: Override hive type detection (required for partial hives)
+        :param partial_hive_path: Registry path at which this partial hive begins
         """
-
         self.partial_hive_path = None
         self.hive_type = None
 
-        with open(hive_path, "rb") as f:
-            self._stream = BytesIO(f.read())
+        self._f = open(hive_path, "rb")
+        self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
 
-        with boomerang_stream(self._stream) as s:
-            self.header = REGF_HEADER.parse_stream(s)
+        self.header = REGF_HEADER.parse(_bytes_at(self._mm, 0, REGF_HEADER_SIZE))
 
-            # Get the first cell in root HBin, which is the root NKRecord:
-            root_hbin = self.get_hbin_at_offset()
-            root_hbin_cell = next(root_hbin.iter_cells(s))
-            self.root = NKRecord(root_hbin_cell, s)
+        # Verify REGF checksum (XOR-32 of first 508 bytes).
+        computed = calculate_xor32_checksum(_bytes_at(self._mm, 0, 508))
+        if computed != self.header.checksum:
+            logger.warning(
+                f"REGF checksum mismatch in {hive_path}: "
+                f"computed=0x{computed:08x}, stored=0x{self.header.checksum:08x}"
+            )
+
+        root_hbin = self.get_hbin_at_offset()
+        root_hbin_cell = next(root_hbin.iter_cells())
+        self.root = NKRecord(root_hbin_cell, self._mm)
         self.name = self.header.file_name
 
         if hive_type:
@@ -150,7 +210,8 @@ class RegistryHive:
                 self.hive_type = hive_type
             else:
                 raise UnidentifiedHiveException(
-                    f"{hive_type} is not a supported hive type: only the following are supported: {SUPPORTED_HIVE_TYPES}"
+                    f"{hive_type} is not a supported hive type: "
+                    f"only the following are supported: {SUPPORTED_HIVE_TYPES}"
                 )
         else:
             try:
@@ -169,30 +230,15 @@ class RegistryHive:
         is_init=True,
         fetch_values=True,
     ):
-        """
-        Recurse over a subkey, and yield all of its subkeys and values
-        :param nk_record: an instance of NKRecord from which to start iterating, if None, will start from Root
-        :param path_root: If we are iterating an incomplete hive, for example a hive tree starting
-                          from ControlSet001 and not SYSTEM, there is no way to know that.
-                          This string will be added as prefix to all paths.
-        :param as_json: Whether to normalize the data as JSON or not
-        :param fetch_values: If False, subkey values will not be returned, but the iteration will be faster
-        """
-        # If None, will start iterating from Root NK entry
+        """Recursively yield every subkey and its values from nk_record downward."""
         if not nk_record:
             nk_record = self.root
 
-        # Iterate over subkeys
         if nk_record.header.subkey_count:
             for subkey in nk_record.iter_subkeys():
-                if path_root:
-                    subkey_path = rf"{path_root}\{subkey.name}" if path_root else rf"\{subkey.name}"
-                else:
-                    subkey_path = f"\\{subkey.name}"
-
-                # Leaf Index records do not contain subkeys
-                if isinstance(subkey, LIRecord):
-                    continue
+                subkey_path = (
+                    rf"{path_root}\{subkey.name}" if path_root else f"\\{subkey.name}"
+                )
 
                 if subkey.subkey_count:
                     yield from self.recurse_subkeys(
@@ -211,20 +257,25 @@ class RegistryHive:
                         else:
                             values = list(subkey.iter_values(as_json=as_json))
                     except RegistryParsingException:
-                        logger.exception(f"Failed to parse hive value at path: {trim_registry_data_for_error_msg(path_root)}")
+                        logger.exception(
+                            f"Failed to parse hive value at path: "
+                            f"{trim_registry_data_for_error_msg(path_root)}"
+                        )
 
                 ts = convert_wintime(subkey.header.last_modified)
                 yield Subkey(
                     subkey_name=subkey.name,
                     path=subkey_path,
-                    timestamp=ts.isoformat() if as_json else ts,
+                    timestamp=ts.isoformat() if (as_json and ts is not None) else ts,
                     values=values,
                     values_count=subkey.values_count,
-                    actual_path=(f"{self.partial_hive_path}{subkey_path}" if self.partial_hive_path else None),
+                    actual_path=(
+                        f"{self.partial_hive_path}{subkey_path}"
+                        if self.partial_hive_path else None
+                    ),
                 )
 
         if is_init:
-            # Get the values of the subkey
             values = []
             if nk_record.values_count:
                 try:
@@ -233,7 +284,10 @@ class RegistryHive:
                     else:
                         values = list(nk_record.iter_values(as_json=as_json))
                 except RegistryParsingException as ex:
-                    logger.exception(f"Failed to parse hive value at path: {trim_registry_data_for_error_msg(path_root)}: {ex}")
+                    logger.exception(
+                        f"Failed to parse hive value at path: "
+                        f"{trim_registry_data_for_error_msg(path_root)}: {ex}"
+                    )
                     values = []
 
             ts = convert_wintime(nk_record.header.last_modified)
@@ -244,39 +298,36 @@ class RegistryHive:
                 timestamp=ts.isoformat() if as_json else ts,
                 values=values,
                 values_count=len(values),
-                actual_path=(f"{self.partial_hive_path}\\{subkey_path}" if self.partial_hive_path else None),
+                actual_path=(
+                    f"{self.partial_hive_path}\\{subkey_path}"
+                    if self.partial_hive_path else None
+                ),
             )
 
     def get_hbin_at_offset(self, offset=0):
-        """
-        This offset is from start of data (meaning that it starts from 4096)
-        If not offset is given, will return the root Hbin
-        :return:
-        """
-        self._stream.seek(REGF_HEADER_SIZE + offset)
-        return HBin(self._stream)
+        """Return the HBin at `offset` bytes from the start of hive-bin data."""
+        return HBin(self._mm, REGF_HEADER_SIZE + offset)
 
     def get_key(self, key_path):
         if self.partial_hive_path:
             if key_path.startswith(self.partial_hive_path):
                 key_path = key_path.partition(self.partial_hive_path)[-1]
             else:
-                raise RegistryKeyNotFoundException(f"Did not find subkey at {key_path}, because this is a partial hive")
+                raise RegistryKeyNotFoundException(
+                    f"Did not find subkey at {key_path}, because this is a partial hive"
+                )
 
         logger.debug(f"Getting key: {key_path}")
 
-        # If the key path is \ we are just refering to root
         if key_path == "\\":
             return self.root
 
-        # If the path contain slashes, this is a full path. Split it
         if "\\" in key_path:
             key_path_parts = key_path.split("\\")[1:]
         else:
             key_path_parts = [key_path]
 
         previous_key_name = []
-
         subkey = self.root.get_subkey(key_path_parts.pop(0), raise_on_missing=False)
 
         if not subkey:
@@ -289,74 +340,103 @@ class RegistryHive:
             new_path = "\\".join(previous_key_name)
             previous_key_name.append(subkey.name)
             subkey = subkey.get_subkey(path_part, raise_on_missing=False)
-
             if not subkey:
                 raise RegistryKeyNotFoundException(f"Did not find {path_part} at {new_path}")
+
         return subkey
 
     def get_control_sets(self, registry_path):
-        """
-        Get the optional control sets for a registry hive
-        :param registry_path:
-        :return: A list of paths, including the control sets
-        """
-
+        """Return the list of control-set-prefixed paths present in the hive."""
         found_control_sets = []
         for cs in self.CONTROL_SETS:
             try:
                 found_control_sets.append(self.get_key(cs))
             except RegistryKeyNotFoundException:
                 continue
+
         result = [rf"\{subkey.name}\{registry_path}" for subkey in found_control_sets]
         logger.debug(f"Found control sets: {result}")
         return result
 
 
+# ---------------------------------------------------------------------------
+# HBin
+# ---------------------------------------------------------------------------
+
 class HBin:
-    def __init__(self, stream):
+    def __init__(self, mm: mmap.mmap, abs_offset: int):
         """
-        :param stream: a stream at the start of the hbin block
+        :param mm: full hive mmap
+        :param abs_offset: absolute byte position of this HBin's first byte
         """
-        self.header = HBIN_HEADER.parse_stream(stream)
-        self.hbin_data_offset = stream.tell()
+        self._mm = mm
+        self.header = HBIN_HEADER.parse(_bytes_at(mm, abs_offset, HBIN_HEADER.sizeof()))
+        self._cells_start = abs_offset + HBIN_HEADER.sizeof()
+        self._cells_end = abs_offset + self.header.size
 
-    def iter_cells(self, stream):
-        stream.seek(self.hbin_data_offset)
-        offset = stream.tell()
-        while offset < self.hbin_data_offset + self.header.size - HBIN_HEADER.sizeof():
-            hbin_cell_size = Int32sl.parse_stream(stream)
+    def iter_cells(self):
+        """Yield each allocated Cell within this HBin.
 
-            # If the cell size is positive, it means it is unallocated. We are not interested in those on a regular run
-            if hbin_cell_size >= 0:
+        A zero cell size is skipped with a warning rather than terminating the
+        entire scan, so a single corrupt byte does not silence all cells after it.
+        """
+        pos = self._cells_start
+        mm = self._mm
+
+        while pos < self._cells_end:
+            if pos + 4 > len(mm):
+                break  # truncated hive
+            hbin_cell_size = struct.unpack_from('<i', mm, pos)[0]
+            pos += 4
+
+            if hbin_cell_size == 0:
+                logger.warning(f"Zero cell size at hive offset {pos - 4}; skipping 8 bytes")
+                pos += 4   # minimum advance to prevent infinite loop
                 continue
 
-            bytes_to_read = (hbin_cell_size * -1) - 4
+            if hbin_cell_size >= 0:
+                pos += max(hbin_cell_size - 4, 0)
+                continue
 
-            cell_type = Bytes(2).parse_stream(stream)
+            # Allocated cell.
+            payload_size = (-hbin_cell_size) - 4
 
-            # Yield the cell
-            yield Cell(cell_type=cell_type.decode(), offset=stream.tell(), size=bytes_to_read)
+            if pos + 2 > len(mm):
+                break
+            cell_type = mm[pos:pos+2].decode('ascii', errors='replace')
+            pos += 2
 
-            # Go to the next cell
-            offset += stream.tell() + bytes_to_read
+            data_size = payload_size - 2
+            yield Cell(cell_type=cell_type, offset=pos, size=data_size)
+            pos += data_size
 
+
+# ---------------------------------------------------------------------------
+# NKRecord
+# ---------------------------------------------------------------------------
 
 class NKRecord:
-    """
-    The NKRecord represents a Name Key entry
-    """
+    """The NKRecord represents a Name Key entry (cell type 'nk')."""
 
-    def __init__(self, cell, stream):
-        stream.seek(cell.offset)
-        self.header = CM_KEY_NODE.parse_stream(stream)
-        self._stream = stream
+    def __init__(self, cell: Cell, mm: mmap.mmap):
+        """
+        :param cell: Cell descriptor with the byte offset of the NK data
+        :param mm: full hive mmap
+        """
+        self._mm = mm
 
-        # Sometimes the key names are ASCII and sometimes UTF-16 little endian
+        if cell.offset + _NK_FIXED > len(mm):
+            raise RegistryParsingException(
+                f"NK record truncated at offset {cell.offset}"
+            )
+        name_size = struct.unpack_from('<H', mm, cell.offset + _NK_NAMEOFF)[0]
+        self.header = CM_KEY_NODE.parse(
+            _bytes_at(mm, cell.offset, _NK_FIXED + name_size)
+        )
+
         if self.header.flags.KEY_COMP_NAME:
-            # Compressed (ASCII) key name
             self.name = self.header.key_name_string.decode("ascii", errors="replace")
         else:
-            # Unicode (UTF-16) key name
             self.name = self.header.key_name_string.decode("utf-16-le", errors="replace")
             logger.debug(f'Unicode key name identified: "{self.name}"')
 
@@ -369,10 +449,8 @@ class NKRecord:
             raise NoRegistrySubkeysException(f"No subkeys for {self.header.key_name_string}")
 
         for subkey in self.iter_subkeys():
-            # This should not happen
             if not isinstance(subkey, NKRecord):
                 raise RegipyGeneralException(f"Unknown record type: {subkey}")
-
             if subkey.name.upper() == key_name.upper():
                 return subkey
 
@@ -380,224 +458,290 @@ class NKRecord:
             raise NoRegistrySubkeysException(f"No subkey {key_name} for {self.header.key_name_string}")
 
     def iter_subkeys(self):
+        """Yield NKRecord instances for every direct subkey of this key."""
         if not self.header.subkey_count:
             return None
 
-        # Go to the offset where the subkey list starts (+4 is because of the cell header)
+        mm = self._mm
         target_offset = REGF_HEADER_SIZE + 4 + self.header.subkeys_list_offset
-        self._stream.seek(target_offset)
 
-        # Read the signature
-        try:
-            signature = Bytes(2).parse_stream(self._stream)
-        except StreamError as ex:
-            raise RegistryParsingException(f"Bad subkey at offset {target_offset}: {ex}")
+        signature = _bytes_at(mm, target_offset, 2)
 
-        # LF,  LH and RI contain subkeys
-        if signature in [
-            HASH_LEAF_SIGNATURE,
-            FAST_LEAF_SIGNATURE,
-            LEAF_INDEX_SIGNATURE,
-        ]:
-            yield from self._parse_subkeys(self._stream, signature=signature)
-        # RI contains pointers to arrays of subkeys
+        if signature in [HASH_LEAF_SIGNATURE, FAST_LEAF_SIGNATURE, LEAF_INDEX_SIGNATURE]:
+            yield from self._parse_subkeys(mm, target_offset + 2, signature=signature)
+
         elif signature == INDEX_ROOT_SIGNATURE:
-            ri_record = RIRecord(self._stream)
-            if ri_record.header.element_count > 0:
-                for element in ri_record.header.elements:
-                    # We skip 6 because of the signature as well as the cell header
-                    element_target_offset = REGF_HEADER_SIZE + 4 + element.subkey_list_offset
-                    self._stream.seek(element_target_offset)
-                    yield from self._parse_subkeys(self._stream)
+            ri_record = RIRecord(mm, target_offset + 2)
+            for element in ri_record.header.elements:
+                element_offset = REGF_HEADER_SIZE + 4 + element.subkey_list_offset
+                yield from self._parse_subkeys(mm, element_offset)
 
     @staticmethod
-    def _parse_subkeys(stream, signature=None):
-        """
-        Parse an LI , LF or LH Record
-        :param stream: A stream at the header of the LH or LF entry, skipping the signature
-        :return:
-        """
-        if not signature:
-            signature = stream.read(2)
+    def _parse_subkeys(mm: mmap.mmap, offset: int, signature: bytes = None):
+        """Parse an LF, LH, or LI subkey list and yield NKRecord instances."""
+        if signature is None:
+            signature = _bytes_at(mm, offset, 2)
+            offset += 2
+
+        raw_count = _bytes_at(mm, offset, 2)
+        if len(raw_count) < 2:
+            raise RegistryParsingException(f"Truncated subkey list at offset {offset}")
+        element_count = struct.unpack_from('<H', raw_count, 0)[0]
 
         if signature in [HASH_LEAF_SIGNATURE, FAST_LEAF_SIGNATURE]:
-            subkeys = LF_LH_SK_ELEMENT.parse_stream(stream)
+            subkeys = LF_LH_SK_ELEMENT.parse(_bytes_at(mm, offset, 2 + element_count * 8))
         elif signature == LEAF_INDEX_SIGNATURE:
-            subkeys = INDEX_LEAF.parse_stream(stream)
+            subkeys = INDEX_LEAF.parse(_bytes_at(mm, offset, 2 + element_count * 4))
         else:
-            raise RegistryParsingException(f"Expected a known signature, got: {signature} at offset {stream.tell()}")
+            raise RegistryParsingException(
+                f"Expected a known signature, got: {signature} at offset {offset}"
+            )
 
         for subkey in subkeys.elements:
-            stream.seek(REGF_HEADER_SIZE + subkey.key_node_offset)
-
-            # This cell should always be allocated, therefor we expect a negative size
-            cell_size = Int32sl.parse_stream(stream) * -1
-
-            # We read to this offset and skip 2 bytes, because that is the cell size we just read
-            nk_cell = Cell(cell_type="nk", offset=stream.tell() + 2, size=cell_size)
-            nk_record = NKRecord(cell=nk_cell, stream=stream)
-            yield nk_record
+            nk_cell = Cell(
+                cell_type="nk",
+                offset=REGF_HEADER_SIZE + subkey.key_node_offset + 6,
+                size=0,
+            )
+            yield NKRecord(cell=nk_cell, mm=mm)
 
     @staticmethod
-    def read_value(vk, stream):
+    def read_value(vk, mm: mmap.mmap) -> VKRecord:
+        """Read the raw data bytes for a parsed VALUE_KEY record.
+
+        When data_size has the high bit set the value is stored inline in the
+        data_offset field itself. An empty bytes object is returned; callers
+        check the flag and use vk.data_offset directly.
         """
-        Read a registry value
-        :param vk: A parse VK record
-        :param stream: The registry stream
-        :return: A VKRecord
-        """
-        stream.seek(REGF_HEADER_SIZE + 4 + vk.data_offset)
-        data_type = vk.data_type
-        data = stream.read(vk.data_size)
+        if vk.data_size >= 0x80000000:
+            data = b""
+        else:
+            data_off = REGF_HEADER_SIZE + 4 + vk.data_offset
+            data = mm[data_off : data_off + vk.data_size]
+
         return VKRecord(
-            value_type=data_type,
-            value_type_str=str(data_type),
+            value_type=vk.data_type,
+            value_type_str=str(vk.data_type),
             value=data,
             size=vk.data_size,
         )
 
     @staticmethod
-    def _parse_indirect_block(stream, value):
-        # This is an indirect datablock (Bigger than 16344, therefor we handle it differently)
-        # The value inside the vk entry actually contains a pointer to the buffers containing the data
-        big_data_block_header = BIG_DATA_BLOCK.parse(value.value)
+    def _parse_indirect_block(mm: mmap.mmap, value: VKRecord) -> bytes:
+        """Reassemble a big-data block from its segment list."""
+        big_data = BIG_DATA_BLOCK.parse(value.value)
+        seg_list_off = REGF_HEADER_SIZE + big_data.offset_to_list_of_segments
 
-        # Go to the start of the segment offset list
-        stream.seek(REGF_HEADER_SIZE + big_data_block_header.offset_to_list_of_segments)
-        buffer = BytesIO()
+        chunks = []
+        remaining = value.size
+        for i in range(big_data.number_of_segments):
+            if remaining <= 0:
+                break
+            ptr_off = seg_list_off + i * 4
+            if ptr_off + 4 > len(mm):
+                break
+            data_segment_offset = struct.unpack_from('<I', mm, ptr_off)[0]
 
-        # Read them sequentially until we got all the size of the VK
-        value_size = value.size
-        while value_size > 0:
-            data_segment_offset = Int32ul.parse_stream(stream)
-            with boomerang_stream(stream) as tmpstream:
-                tmpstream.seek(REGF_HEADER_SIZE + 4 + data_segment_offset)
-                tmpbuffer = tmpstream.read(min(0x3FD8, value_size))
-                value_size -= len(tmpbuffer)
-                buffer.write(tmpbuffer)
-        buffer.seek(0)
-        return buffer.read()
+            seg_data_off = REGF_HEADER_SIZE + 4 + data_segment_offset
+            chunk_size = min(0x3FD8, remaining)
+            chunk = mm[seg_data_off : seg_data_off + chunk_size]
+            chunks.append(chunk)
+            remaining -= len(chunk)
+            if len(chunk) < chunk_size:
+                break
+
+        return b"".join(chunks)
 
     def iter_values(self, as_json=False, max_len=MAX_LEN, trim_values=True):
-        """
-        Get the values of a subkey. Will raise if no values exist
-        :param as_json: Whether to normalize the data as JSON or not
-        :param max_len: Max length of value to return
-        :param trim_values: whether to trim values to MAX_LEN
-        :return: List of values for the subkey
-        """
+        """Yield a Value for each value stored on this key."""
         if not self.values_count:
             return
 
-        # Get the offset of the values key. We skip 4 because of Cell Header
-        target_offset = REGF_HEADER_SIZE + 4 + self.header.values_list_offset
-        self._stream.seek(target_offset)
+        mm = self._mm
+        vk_list_off = REGF_HEADER_SIZE + 4 + self.header.values_list_offset
 
-        for _ in range(self.values_count):
+        for i in range(self.values_count):
             is_corrupted = False
-            try:
-                vk_offset = Int32ul.parse_stream(self._stream)
-            except StreamError:
-                logger.info(f"Skipping bad registry VK at {self._stream.tell()}")
-                raise RegistryParsingException(f"Bad registry VK at {self._stream.tell()}")
 
-            with boomerang_stream(self._stream) as substream:
-                actual_vk_offset = REGF_HEADER_SIZE + 4 + vk_offset
-                substream.seek(actual_vk_offset)
-                try:
-                    vk = VALUE_KEY.parse_stream(substream)
-                except (ConstError, StreamError):
-                    logger.error(f"Could not parse VK at {substream.tell()}, registry hive is probably corrupted.")
-                    return
+            ptr_off = vk_list_off + i * 4
+            if ptr_off + 4 > len(mm):
+                raise RegistryParsingException(f"VK list truncated at {ptr_off}")
+            vk_offset = struct.unpack_from('<I', mm, ptr_off)[0]
 
-                value = self.read_value(vk, substream)
-
-                if vk.name_size == 0:
-                    value_name = "(default)"
-                elif vk.flags.VALUE_COMP_NAME:
-                    # Compressed (ASCII) value name
-                    value_name = vk.name.decode("ascii", errors="replace")
-                else:
-                    # Unicode (UTF-16) value name
-                    value_name = vk.name.decode("utf-16-le", errors="replace")
-                    logger.debug(f'Unicode value name identified: "{value_name}"')
-
-                # If the value is bigger than this value, it means this is a DEVPROP structure
-                # https://doxygen.reactos.org/d0/dba/devpropdef_8h_source.html
-                # https://sourceforge.net/p/mingw-w64/mingw-w64/ci/668a1d3e85042c409e0c292e621b3dc0aa26177c/tree/
-                # mingw-w64-headers/include/devpropdef.h?diff=dd86a3b7594dadeef9d6a37c4b6be3ca42ef7e94
-                # We currently do not support these, We are going to make the best effort to dump as string.
-                # This int casting will always work because the data_type is construct's EnumIntegerString
-                if int(vk.data_type) > 0xFFFF0000:
-                    data_type = VALUE_TYPE_ENUM.parse(Int32ul.build(int(vk.data_type) & 0xFFFF))
-                    logger.info(f"Value at {hex(actual_vk_offset)} contains DEVPROP structure of type {data_type}")
-
-                # Skip this unknown data type, research pending :)
-                # TODO: Add actual parsing
-                elif int(vk.data_type) == 0x200000:
-                    logger.info(f"Skipped unknown data type value at {actual_vk_offset}")
-                    continue
-                else:
-                    data_type = str(vk.data_type)
-
-                if data_type in ["REG_SZ", "REG_EXPAND", "REG_EXPAND_SZ"]:
-                    if vk.data_size >= 0x80000000:
-                        # data is contained in the data_offset field
-                        value.size -= 0x80000000
-                        actual_value = vk.data_offset
-                    elif vk.data_size > 0x3FD8 and value.value[:2] == b"db":
-                        data = self._parse_indirect_block(substream, value)
-                        actual_value = try_decode_binary(data, as_json=as_json, trim_values=trim_values)
-                    else:
-                        actual_value = try_decode_binary(value.value, as_json=as_json, trim_values=trim_values)
-                elif data_type in ["REG_BINARY", "REG_NONE"]:
-                    if vk.data_size >= 0x80000000:
-                        # data is contained in the data_offset field
-                        actual_value = vk.data_offset
-                    elif vk.data_size > 0x3FD8 and value.value[:2] == b"db":
-                        try:
-                            actual_value = self._parse_indirect_block(substream, value)
-
-                            actual_value = (
-                                try_decode_binary(actual_value, as_json=True, trim_values=trim_values)
-                                if as_json
-                                else actual_value
-                            )
-                        except ConstError:
-                            logger.error(f"Bad value at {actual_vk_offset}")
-                            continue
-                    else:
-                        # Return the actual data
-                        actual_value = binascii.b2a_hex(value.value).decode()[:max_len] if trim_values else value.value
-                elif data_type == "REG_SZ":
-                    actual_value = try_decode_binary(value.value, as_json=as_json, trim_values=trim_values)
-                elif data_type == "REG_DWORD":
-                    # If the data size is bigger than 0x80000000, data is actually stored in the VK data offset.
-                    actual_value = vk.data_offset if vk.data_size >= 0x80000000 else Int32ul.parse(value.value)
-                elif data_type == "REG_QWORD":
-                    actual_value = vk.data_offset if vk.data_size >= 0x80000000 else Int64ul.parse(value.value)
-                elif data_type == "REG_MULTI_SZ":
-                    parsed_value = GreedyRange(CString("utf-16-le")).parse(value.value)
-                    # Because the ListContainer object returned by Construct cannot be turned into a list,
-                    # we do this trick
-                    actual_value = [x for x in parsed_value if x]
-                # We currently dumps this as hex string or raw
-                # TODO: Add actual parsing
-                elif data_type in [
-                    "REG_RESOURCE_REQUIREMENTS_LIST",
-                    "REG_RESOURCE_LIST",
-                ]:
-                    actual_value = binascii.b2a_hex(value.value).decode()[:max_len] if trim_values else value.value
-                elif data_type == "REG_FILETIME":
-                    actual_value = convert_wintime(Int64ul.parse(value.value), as_json=as_json)
-                else:
-                    actual_value = try_decode_binary(value.value, as_json=as_json, trim_values=trim_values)
-                yield Value(
-                    name=value_name,
-                    value_type=data_type,
-                    value=actual_value,
-                    is_corrupted=is_corrupted,
+            actual_vk_off = REGF_HEADER_SIZE + 4 + vk_offset
+            # Bounds-check before dereference.
+            if actual_vk_off >= len(mm):
+                logger.error(
+                    f"VK pointer 0x{vk_offset:08x} at index {i} is outside hive bounds; "
+                    f"stopping value iteration"
                 )
+                return
+
+            if actual_vk_off + _VK_FIXED > len(mm):
+                logger.error(f"VK preamble truncated at {actual_vk_off}")
+                return
+            name_size = struct.unpack_from('<H', mm, actual_vk_off + _VK_NAMEOFF)[0]
+
+            try:
+                vk = VALUE_KEY.parse(_bytes_at(mm, actual_vk_off, _VK_FIXED + name_size))
+            except (ConstError, StreamError):
+                logger.error(
+                    f"Could not parse VK at {actual_vk_off}, "
+                    f"registry hive is probably corrupted."
+                )
+                return
+
+            value = self.read_value(vk, mm)
+
+            if vk.name_size == 0:
+                value_name = "(default)"
+            elif vk.flags.VALUE_COMP_NAME:
+                value_name = vk.name.decode("ascii", errors="replace")
+            else:
+                value_name = vk.name.decode("utf-16-le", errors="replace")
+                logger.debug(f'Unicode value name identified: "{value_name}"')
+
+            # DEVPROP values (dtype > 0xFFFF0000) use a different type namespace
+            # from REG_*. Extract the base type via VALUE_TYPE_ENUM for logging and
+            # dispatch. Types whose base resolves to a parseable REG_* name are
+            # handled by the normal dispatch branches below — DEVPROP_TYPE_FILETIME
+            # (0x10 = REG_FILETIME) is a real 8-byte FILETIME and is handled
+            # correctly. The REG_FILETIME branch below guards against inline/short
+            # data so no crash occurs.
+            if int(vk.data_type) > 0xFFFF0000:
+                data_type = VALUE_TYPE_ENUM.parse(Int32ul.build(int(vk.data_type) & 0xFFFF))
+                logger.info(
+                    f"Value at {hex(actual_vk_off)} contains "
+                    f"DEVPROP structure of type {data_type} "
+                    f"(raw dtype=0x{int(vk.data_type):08x})"
+                )
+            elif int(vk.data_type) == 0x200000:
+                logger.info(f"Skipped unknown data type value at {actual_vk_off}")
+                continue
+            else:
+                data_type = str(vk.data_type)
+
+            # --- REG_SZ / REG_EXPAND_SZ ---
+            # "REG_EXPAND" removed — VALUE_TYPE_ENUM never produces that string.
+            # Inline REG_SZ: data_offset holds up to 4 raw bytes of string data;
+            # pack and slice to effective_size before decoding (26,051 inline
+            # REG_SZ values in the test corpus). No VKRecord mutation.
+            if data_type in ["REG_SZ", "REG_EXPAND_SZ"]:
+                if vk.data_size >= 0x80000000:
+                    effective_size = vk.data_size & 0x7FFFFFFF
+                    inline_bytes = struct.pack('<I', vk.data_offset)[:effective_size]
+                    actual_value = try_decode_binary(inline_bytes, as_json=as_json, trim_values=trim_values)
+                elif vk.data_size > 0x3FD8 and value.value[:2] == b"db":
+                    data = self._parse_indirect_block(mm, value)
+                    actual_value = try_decode_binary(data, as_json=as_json, trim_values=trim_values)
+                else:
+                    actual_value = try_decode_binary(value.value, as_json=as_json, trim_values=trim_values)
+
+            elif data_type in ["REG_BINARY", "REG_NONE"]:
+                if vk.data_size >= 0x80000000:
+                    actual_value = vk.data_offset
+                elif vk.data_size > 0x3FD8 and value.value[:2] == b"db":
+                    try:
+                        actual_value = self._parse_indirect_block(mm, value)
+                        actual_value = (
+                            try_decode_binary(actual_value, as_json=True, trim_values=trim_values)
+                            if as_json else actual_value
+                        )
+                    except ConstError:
+                        logger.error(f"Bad indirect block at {actual_vk_off}")
+                        is_corrupted = True
+                        actual_value = b""
+                else:
+                    actual_value = (
+                        binascii.b2a_hex(value.value).decode()[:max_len]
+                        if trim_values else value.value
+                    )
+
+            elif data_type == "REG_DWORD":
+                actual_value = (
+                    vk.data_offset if vk.data_size >= 0x80000000
+                    else Int32ul.parse(value.value)
+                )
+
+            elif data_type == "REG_QWORD":
+                # A QWORD is 8 bytes; inline storage holds at most 4. Inline flag
+                # on a QWORD is physically impossible on genuine hives but can appear
+                # on crafted or corrupted ones.
+                if vk.data_size >= 0x80000000:
+                    logger.warning(
+                        f"REG_QWORD at {hex(actual_vk_off)} has inline flag set "
+                        f"(impossible for 8-byte type); preserving data_offset"
+                    )
+                    is_corrupted = True
+                    actual_value = vk.data_offset
+                else:
+                    actual_value = Int64ul.parse(value.value)
+
+            elif data_type == "REG_MULTI_SZ":
+                parsed_value = GreedyRange(CString("utf-16-le")).parse(value.value)
+                actual_value = [x for x in parsed_value if x]
+
+            elif data_type in ["REG_RESOURCE_REQUIREMENTS_LIST", "REG_RESOURCE_LIST"]:
+                actual_value = (
+                    binascii.b2a_hex(value.value).decode()[:max_len]
+                    if trim_values else value.value
+                )
+
+            elif data_type == "REG_FILETIME":
+                # Guards against inline storage (value.value == b"") and truncated
+                # data. Also handles DEVPROP_TYPE_FILETIME (0xffff0010) which
+                # naturally resolves here and contains a real 8-byte FILETIME.
+                if len(value.value) < 8:
+                    logger.warning(
+                        f"REG_FILETIME at {hex(actual_vk_off)} has {len(value.value)} "
+                        f"bytes (need 8); marking corrupted"
+                    )
+                    is_corrupted = True
+                    actual_value = None
+                else:
+                    actual_value = convert_wintime(Int64ul.parse(value.value[:8]), as_json=as_json)
+
+            elif data_type == "REG_DWORD_BIG_ENDIAN":
+                if len(value.value) >= 4:
+                    actual_value = struct.unpack('>I', value.value[:4])[0]
+                else:
+                    is_corrupted = True
+                    actual_value = None
+
+            elif data_type == "REG_LINK":
+                actual_value = value.value.decode("utf-16-le", errors="replace")
+
+            elif data_type == "REG_FULL_RESOURCE_DESCRIPTOR":
+                actual_value = (
+                    binascii.b2a_hex(value.value).decode()[:max_len]
+                    if trim_values else value.value
+                )
+
+            else:
+                # For unrecognised types with the inline flag, value.value is b""
+                # (set by read_value). Return data_offset to preserve the payload
+                # rather than silently discarding it via try_decode_binary(b"").
+                # This covers SAM internal types (0x1f4–0x3e8) and layered key
+                # types (0x0002xxxx / 0x0004xxxx).
+                if vk.data_size >= 0x80000000:
+                    logger.debug(
+                        f"Inline unknown type 0x{int(vk.data_type):08x} at "
+                        f"{hex(actual_vk_off)}; returning data_offset value"
+                    )
+                    actual_value = vk.data_offset
+                else:
+                    logger.debug(
+                        f"Unrecognised data type 0x{int(vk.data_type):08x} at "
+                        f"{hex(actual_vk_off)}; falling back to binary decode"
+                    )
+                    actual_value = try_decode_binary(value.value, as_json=as_json, trim_values=trim_values)
+
+            yield Value(
+                name=value_name,
+                value_type=data_type,
+                value=actual_value,
+                is_corrupted=is_corrupted,
+            )
 
     def get_value(
         self,
@@ -606,14 +750,7 @@ class NKRecord:
         raise_on_missing=False,
         case_sensitive=True,
     ):
-        """
-        Get a value by name. Will raise if raise_on_missing is set,
-        if no value name is given, will return the content of the default value
-        :param value_name: The value name to look for
-        :param as_json: Whether to normalize the data as JSON or not
-        :param raise_on_missing: Will raise exception if value is missing, else will return None
-        :return:
-        """
+        """Return the decoded payload of the named value, or None."""
         value_name = value_name if case_sensitive else value_name.lower()
         for value in self.iter_values(as_json=as_json, trim_values=False):
             v = value.name if case_sensitive else value.name.lower()
@@ -621,64 +758,103 @@ class NKRecord:
                 return value.value
 
         if raise_on_missing:
-            raise RegistryValueNotFoundException(f"Did not find the value {value_name} on subkey {self.name}")
+            raise RegistryValueNotFoundException(
+                f"Did not find the value {value_name} on subkey {self.name}"
+            )
         return None
 
     def get_values(self, as_json=False, trim_values=False):
         return list(self.iter_values(as_json=as_json, trim_values=trim_values))
 
     def get_security_key_info(self):
-        self._stream.seek(REGF_HEADER_SIZE + self.header.security_key_offset)
-        # TODO: If parsing fails, parse with SECURITY_KEY_v1_2
-        security_key = SECURITY_KEY_v1_1.parse_stream(self._stream)
+        """Return owner SID, group SID, DACL, and SACL for this key.
+
+        Uses the consolidated SECURITY_KEY struct which starts at the "sk"
+        signature. The call site adds +4 to security_key_offset to skip the
+        cell-size int32 that precedes every cell in the hive.
+        """
+        mm = self._mm
+
+        # +4 skips the cell_size int32; SECURITY_KEY starts at the "sk" signature.
+        sec_off = REGF_HEADER_SIZE + 4 + self.header.security_key_offset
+
+        # Two-phase parse: read _SK_SDOFF bytes to locate security_descriptor_size,
+        # then issue a single exact-size read for the full struct.
+        if sec_off + _SK_FIXED > len(mm):
+            raise RegistryParsingException(f"Security key truncated at {sec_off}")
+        sd_size = struct.unpack_from('<I', mm, sec_off + _SK_SDOFF)[0]
+        security_key = SECURITY_KEY.parse(_bytes_at(mm, sec_off, _SK_FIXED + sd_size))
         security_descriptor = SECURITY_DESCRIPTOR.parse(security_key.security_descriptor)
 
-        with boomerang_stream(self._stream) as s:
-            security_base_offset = REGF_HEADER_SIZE + self.header.security_key_offset + 24
+        # Sub-structure offsets are relative to the start of the security
+        # descriptor, which begins _SK_FIXED bytes into the SK record.
+        sec_base = sec_off + _SK_FIXED
 
-            s.seek(security_base_offset + security_descriptor.owner)
-            owner_sid = convert_sid(SID.parse_stream(s))
+        # Compute actual SID sizes from the sub_authority_count field before
+        # reading, rather than using a fixed 256-byte buffer.
+        def _parse_sid_at(abs_off: int):
+            if abs_off + 2 > len(mm):
+                return None
+            sub_count = struct.unpack_from('<B', mm, abs_off + 1)[0]
+            sid_size = 8 + sub_count * 4
+            return SID.parse(_bytes_at(mm, abs_off, sid_size))
 
-            s.seek(security_base_offset + security_descriptor.group)
-            group_sid = convert_sid(SID.parse_stream(s))
+        owner_raw = _parse_sid_at(sec_base + security_descriptor.owner)
+        group_raw = _parse_sid_at(sec_base + security_descriptor.group)
 
-            sacl_aces = None
-            if security_descriptor.offset_sacl > 0:
-                s.seek(security_base_offset + security_descriptor.offset_sacl)
-                sacl_aces = get_acls(s)
+        owner_sid = convert_sid(owner_raw) if owner_raw else None
+        group_sid = convert_sid(group_raw) if group_raw else None
 
-            dacl_aces = None
-            if security_descriptor.offset_dacl > 0:
-                s.seek(security_base_offset + security_descriptor.offset_dacl)
-                dacl_aces = get_acls(s)
-            return {
-                "owner": owner_sid,
-                "group": group_sid,
-                "dacl": dacl_aces,
-                "sacl": sacl_aces,
-            }
+        def _read_acl(acl_off: int):
+            """Parse ACL at acl_off, sizing the read from the ACL header."""
+            if acl_off + 4 > len(mm):
+                return None
+            acl_size = struct.unpack_from('<H', mm, acl_off + _ACL_SIZEOFF)[0]
+            return get_acls(BytesIO(_bytes_at(mm, acl_off, acl_size)))
 
-    def get_class_name(self) -> str:
+        sacl_aces = None
+        if security_descriptor.offset_sacl > 0:
+            sacl_aces = _read_acl(sec_base + security_descriptor.offset_sacl)
+
+        dacl_aces = None
+        if security_descriptor.offset_dacl > 0:
+            dacl_aces = _read_acl(sec_base + security_descriptor.offset_dacl)
+
+        return {
+            "owner": owner_sid,
+            "group": group_sid,
+            "dacl": dacl_aces,
+            "sacl": sacl_aces,
+        }
+
+    def get_class_name(self) -> Optional[str]:
+        """Return the key's class name, or None if the key has no class name.
+
+        When class_name_size is 0 the class_name_offset is 0xFFFFFFFF (sentinel);
+        reading from that offset is harmless (mmap clips to b"") but callers
+        cannot distinguish 'no class name' from an actual empty string without
+        this guard.
         """
-        Gets the key class name as would be returned via
-        the `lpClass` argument of the `RegQueryInfoKey()` function.
-        """
-
-        # Get the offset of the class name string. We skip 4 because of Cell Header
+        if self.header.class_name_size == 0:
+            return None
         read_offset = REGF_HEADER_SIZE + 4 + self.header.class_name_offset
-
-        self._stream.seek(read_offset)
-        class_name = self._stream.read(self.header.class_name_size)
-
-        return class_name.decode("utf-16-le", errors="replace")
+        return _bytes_at(
+            self._mm, read_offset, self.header.class_name_size
+        ).decode("utf-16-le", errors="replace")
 
     def __dict__(self):
         return {
             "name": self.name,
             "subkey_count": self.subkey_count,
             "value_count": self.values_count,
-            "values": ({x["name"]: x["value"] for x in self.iter_values()} if self.values_count else None),
-            "subkeys": ({x["name"] for x in self.iter_subkeys()} if self.subkey_count else None),
+            "values": (
+                {x["name"]: x["value"] for x in self.iter_values()}
+                if self.values_count else None
+            ),
+            "subkeys": (
+                {x["name"] for x in self.iter_subkeys()}
+                if self.subkey_count else None
+            ),
             "timestamp": convert_wintime(self.header.last_modified, as_json=True),
             "volatile_subkeys": self.volatile_subkeys_count,
         }

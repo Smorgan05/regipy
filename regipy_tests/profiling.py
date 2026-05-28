@@ -4,10 +4,10 @@ import io
 import lzma
 import os
 import pstats
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from pstats import SortKey
-from tempfile import mktemp
 
 import logging
 
@@ -32,12 +32,27 @@ def profiling():
 @contextmanager
 def get_file_from_tests(file_name):
     path = str(Path(__file__).parent.joinpath("data").joinpath(file_name))
-    tempfile_path = mktemp()
-    with open(tempfile_path, "wb") as tmp:
+    # Use NamedTemporaryFile(delete=False) — mktemp() is deprecated and
+    # creates a TOCTOU race. delete=False lets us control cleanup manually,
+    # which is required on Windows (open files cannot be deleted).
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".dat")
+    tempfile_path = tmp.name
+    try:
         with lzma.open(path) as f:
             tmp.write(f.read())
-    yield tempfile_path
-    os.remove(tempfile_path)
+        tmp.close()  # ← must be closed before RegistryHive opens it on Windows
+        yield tempfile_path
+    finally:
+        # RegistryHive may still hold the handle here; close it defensively
+        # and tolerate failure in case the caller already closed it.
+        try:
+            tmp.close()
+        except Exception:
+            pass
+        try:
+            os.remove(tempfile_path)
+        except OSError as e:
+            logger.warning("Could not remove temp file %s: %s", tempfile_path, e)
 
 
 registry_path = "SYSTEM_2.xz"

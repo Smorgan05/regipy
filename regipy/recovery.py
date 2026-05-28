@@ -4,7 +4,7 @@ from io import BytesIO
 
 from construct import Int32ul
 
-from regipy import boomerang_stream
+from regipy.utils import boomerang_stream
 from regipy.exceptions import RegistryRecoveryException
 from regipy.hive_types import DIRT_TRANSACTION_LOG_MAGIC, HVLE_TRANSACTION_LOG_MAGIC
 from regipy.registry import RegistryHive

@@ -42,7 +42,7 @@ def _get_name_value_tuples(subkey: NKRecord) -> set[tuple[str, Any]]:
     """
     values_tuple: set[tuple[str, Any]] = set()
     for value in subkey.iter_values(as_json=True):
-        if not value.value:
+        if value.value is None:
             continue
 
         if isinstance(value.value, list):
@@ -106,45 +106,43 @@ def compare_hives(first_hive_path, second_hive_path, verbose=False):
     first_hive_diff_subkeys = first_hive_subkeys - second_hive_subkeys
     second_hive_diff_subkeys = second_hive_subkeys - first_hive_subkeys
 
-    # Find subkeys that exist in both hives, but were modified. Look for new values and subkeys
+    # Find subkeys that exist in both hives, but were modified.
+    # Dict lookup O(n) replaces the original O(n²) nested loop.
+    second_diff_by_path = {path: ts for path, ts in second_hive_diff_subkeys if path}
     for path_1, ts_1 in first_hive_diff_subkeys:
-        for path_2, ts_2 in second_hive_diff_subkeys:
-            if path_1 and path_1 == path_2 and ts_1 != ts_2:
-                first_subkey_nk_record = first_registry_hive.get_key(path_1)
-                second_subkey_nk_record = second_registry_hive.get_key(path_2)
+        ts_2 = second_diff_by_path.get(path_1)
+        if path_1 and ts_2 is not None and ts_1 != ts_2:
+            first_subkey_nk_record = first_registry_hive.get_key(path_1)
+            second_subkey_nk_record = second_registry_hive.get_key(path_1)
 
-                # Compare values between the subkeys
-                first_subkey_values = set()
-                second_subkey_values = set()
+            # Compare values between the subkeys
+            first_subkey_values = set()
+            second_subkey_values = set()
 
-                if first_subkey_nk_record.values_count:
-                    first_subkey_values = _get_name_value_tuples(first_subkey_nk_record)
+            if first_subkey_nk_record.values_count:
+                first_subkey_values = _get_name_value_tuples(first_subkey_nk_record)
 
-                if second_subkey_nk_record.values_count:
-                    second_subkey_values = _get_name_value_tuples(second_subkey_nk_record)
+            if second_subkey_nk_record.values_count:
+                second_subkey_values = _get_name_value_tuples(second_subkey_nk_record)
 
-                # If one hive or the other contain values, and they are different, compare values
-                if (first_subkey_values or second_subkey_values) and (first_subkey_values != second_subkey_values):
-                    first_hive_value_names = {x[0] for x in first_subkey_values}
-                    second_hive_value_names = {x[0] for x in second_subkey_values}
+            # If one hive or the other contain values, and they are different, compare values
+            if (first_subkey_values or second_subkey_values) and (first_subkey_values != second_subkey_values):
+                first_hive_value_names = {x[0] for x in first_subkey_values}
+                second_hive_value_names = {x[0] for x in second_subkey_values}
 
-                    values_in_first_but_not_in_second = first_hive_value_names - second_hive_value_names
-                    values_in_second_but_not_in_first = second_hive_value_names - first_hive_value_names
+                values_in_first_but_not_in_second = first_hive_value_names - second_hive_value_names
+                values_in_second_but_not_in_first = second_hive_value_names - first_hive_value_names
 
-                    # If there are value names that are present in the first subkey but not the second
-                    # Iterate over all values in the first subkey
-                    # If the value name is one of those that is not on the second subkey, add it to the set
-                    if values_in_first_but_not_in_second:
-                        found_differences.extend(
-                            ("new_value", f"{n}: {d} @ {ts_1}", None, path_1)
-                            for n, d in get_values_from_tuples(first_subkey_values, values_in_first_but_not_in_second)
-                        )
+                if values_in_first_but_not_in_second:
+                    found_differences.extend(
+                        ("new_value", f"{n}: {d} @ {ts_1}", None, path_1)
+                        for n, d in get_values_from_tuples(first_subkey_values, values_in_first_but_not_in_second)
+                    )
 
-                    if values_in_second_but_not_in_first:
-                        found_differences.extend(
-                            ("new_value", None, f"{n}: {d} @ {ts_2}", path_1)
-                            for n, d in get_values_from_tuples(second_subkey_values, values_in_second_but_not_in_first)
-                        )
+                if values_in_second_but_not_in_first:
+                    found_differences.extend(
+                        ("new_value", None, f"{n}: {d} @ {ts_2}", path_1)
+                        for n, d in get_values_from_tuples(second_subkey_values, values_in_second_but_not_in_first)
+                    )
 
-                # We do not compare subkeys for each subkey, because we would have detected those.
     return found_differences
